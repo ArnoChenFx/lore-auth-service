@@ -131,6 +131,7 @@ pkey_file = "/run/lore-stack/privkey.pem"
 
 [environment.endpoint]
 auth_url = "https://$external_host:$auth_grpc_port"
+user_url = "https://$external_host:$auth_grpc_port"
 
 [server.auth]
 jwt_issuer = "https://$external_host:$auth_https_port"

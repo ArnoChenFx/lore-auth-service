@@ -30,6 +30,7 @@ import {
   listResourceAccessAssignments,
   listResources,
   listUsers,
+  renameResource,
   revokeRefreshToken,
   setUserPassword,
   setUserResourcePermissions,
@@ -443,6 +444,25 @@ async function handleCreateResource(
   return json(resource, 201);
 }
 
+async function handleRenameResource(
+  context: AuthServiceContext,
+  req: Request,
+  resourceId: string,
+): Promise<Response> {
+  const check = await requireAdmin(context, req);
+  if (!check.ok) return errorResponse(check.message, check.status);
+  const parsed = await parseJsonBody(req);
+  if (!parsed.ok) return jsonBodyError(parsed.reason);
+  const resourceName =
+    typeof parsed.value.resource_name === "string" ? parsed.value.resource_name.trim() : "";
+  if (!resourceName) {
+    return errorResponse("resource_name is required", 400);
+  }
+  const updated = renameResource(context.config.dbPath, resourceId, resourceName);
+  if (!updated) return errorResponse("Resource was not found", 404);
+  return json(updated);
+}
+
 async function handleSetResourceAccess(
   context: AuthServiceContext,
   req: Request,
@@ -641,6 +661,11 @@ export function createHttpHandler(context: AuthServiceContext) {
         return handleCreateResource(context, req);
       }
 
+      const resourceMatch = path.match(/^\/admin\/resources\/([^/]+)$/);
+      if (resourceMatch && method === "PATCH") {
+        return handleRenameResource(context, req, decodeURIComponent(resourceMatch[1]));
+      }
+
       const assignmentMatch = path.match(
         /^\/admin\/resources\/([^/]+)\/users\/([^/]+)$/,
       );
@@ -734,7 +759,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  // 该诊断命令专门供发布流水线验证单文件产物：它会真实解析两个嵌入的 Proto，
+  // 该诊断命令专门供发布流水线验证单文件产物：它会真实解析所有嵌入的 Proto，
   // 但不会创建数据库、密钥或监听端口，因此可安全地在任意临时目录运行。
   if (args.includes("--check-embedded-protos")) {
     if (!isStandaloneExecutable) {
@@ -747,6 +772,8 @@ async function main(): Promise<void> {
         embedded_file_count: Bun.embeddedFiles.length,
         auth_service: Boolean(loaded.authService),
         rebac_service: Boolean(loaded.rebacService),
+        user_service: Boolean(loaded.userService),
+        repository_registry_service: Boolean(loaded.repositoryRegistryService),
       }),
     );
     return;

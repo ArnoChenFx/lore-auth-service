@@ -150,17 +150,26 @@ describe("Lore gRPC authentication flow", () => {
     );
     expect(approval.ok).toBe(true);
 
+    const beforePollSeconds = Math.floor(Date.now() / 1000);
     const polled = await call<{
       user_token: { user_token: string; user_id: string; expires_at: number };
     }>(authClient, "GetAuthSession", {
       client_state: "client-state-grpc-test",
       session_code: start.session_code,
     });
+    const afterPollSeconds = Math.floor(Date.now() / 1000);
     expect(polled.user_token.user_id).toBe("1");
+    expect(polled.user_token.expires_at).toBeGreaterThanOrEqual(
+      beforePollSeconds + context.config.tokenTtl - 1,
+    );
+    expect(polled.user_token.expires_at).toBeLessThanOrEqual(
+      afterPollSeconds + context.config.tokenTtl + 1,
+    );
     const authn = polled.user_token.user_token;
     expect((await verifyToken(context.keys, context.config, authn))?.name).toBe("alice");
 
     const resourceId = `urc-${"b".repeat(32)}`;
+    const forbiddenResourceId = `urc-${"c".repeat(32)}`;
     await call(
       rebacClient,
       "CreateResource",
@@ -178,7 +187,7 @@ describe("Lore gRPC authentication flow", () => {
     expect(permissions.resource_permission[0]?.resource_id).toBe(resourceId);
 
     const exchanged = await call<{
-      token: { user_token: string };
+      token: { user_token: string; expires_at: number };
     }>(
       authClient,
       "ExchangeUserTokenForMultiresourceToken",
@@ -197,8 +206,48 @@ describe("Lore gRPC authentication flow", () => {
       "admin",
       "migrate",
       "obliterate",
+      "owner",
+      "presign",
+      "push-protected",
       "read",
+      "set-protected",
       "write",
     ]);
+
+    // 未开启 allow_partial_resources 时，只要有任意请求资源无权限即拒绝。
+    await expect(
+      call(
+        authClient,
+        "ExchangeUserTokenForMultiresourceToken",
+        { resource_id: [resourceId, forbiddenResourceId], allow_partial_resources: false },
+        authn,
+      ),
+    ).rejects.toThrow("not allowed to access every requested resource");
+
+    // 开启 allow_partial_resources 时，仅签发用户有权限的子集。
+    const partial = await call<{
+      token: { user_token: string };
+    }>(
+      authClient,
+      "ExchangeUserTokenForMultiresourceToken",
+      { resource_id: [resourceId, forbiddenResourceId], allow_partial_resources: true },
+      authn,
+    );
+    const partialAuthz = await verifyToken(
+      context.keys,
+      context.config,
+      partial.token.user_token,
+    );
+    expect(partialAuthz?.resources?.map((item) => item.resource_id)).toEqual([resourceId]);
+
+    // 即使开启 allow_partial_resources，所有资源均无权限仍应拒绝。
+    await expect(
+      call(
+        authClient,
+        "ExchangeUserTokenForMultiresourceToken",
+        { resource_id: [forbiddenResourceId], allow_partial_resources: true },
+        authn,
+      ),
+    ).rejects.toThrow("not allowed to access any requested resource");
   });
 });

@@ -1,16 +1,17 @@
 # Lore Auth Service
 
-Lore Auth Service 是基于 TypeScript 与 Bun 实现的 [Epic Games Lore](https://github.com/EpicGames/lore) 原生浏览器认证及仓库授权服务。它提供 `ucs.auth.UrcAuthApi`、`ucs.auth.RebacApi` gRPC 服务，签发 Lore 兼容的 RS256 JWT，发布 JWKS，并附带轻量浏览器管理后台。
+Lore Auth Service 是基于 TypeScript 与 Bun 实现的 [Epic Games Lore](https://github.com/EpicGames/lore) 原生浏览器认证、用户目录及仓库授权服务。它提供 `epic_urc.UrcAuthApi`、`ucs.auth.RebacApi`、`lore.user.v1.UserService` 与 `lore.user.v1.RepositoryRegistryService` gRPC 服务，签发 Lore 兼容的 RS256 JWT，发布 JWKS，并附带轻量浏览器管理后台。
 
 [English](README.md)
 
 ## 已实现能力
 
 - Lore 原生浏览器登录：创建会话、打开登录页、轮询并取得 AuthN Token
-- 含 Lore 必需 Claims 的 AuthN JWT 与仓库范围 AuthZ JWT
-- 通过 `LookupUserPermissions` 浏览有权访问的仓库
-- 通过 Lore ReBAC 创建和删除仓库资源
-- 按用户配置仓库 `read`、`write`、`admin`、`obliterate`、`migrate` 权限
+- 含 Lore 必需 Claims 的 AuthN JWT 与仓库范围 AuthZ JWT（支持 Lore 0.16.0 的 `allow_partial_resources` 部分资源换票）
+- 通过 `LookupUserPermissions` 与 `lore.user.v1.RepositoryRegistryService.RepositoryList` 浏览有权访问的仓库
+- 通过 `lore.user.v1.RepositoryRegistryService` 与兼容的 Lore ReBAC 创建、重命名（`lore repository rename`）及删除仓库资源
+- 通过 `lore.user.v1.UserService`（`UserGet` / `UserFind`）与兼容的 `UrcAuthApi` 查询用户目录
+- 按用户配置仓库 `read`、`write`、`owner`、`admin`、`push-protected`、`set-protected`、`obliterate`、`migrate`、`presign` 九项权限
 - 使用 scrypt 哈希密码的本地账号
 - 供 Lore Server 验签的 JWKS
 - 面向管理后台和 API 客户端的 REST Access/Refresh Token
@@ -70,7 +71,7 @@ curl http://localhost:8080/.well-known/jwks.json
 
 ## 跨平台可执行程序
 
-项目使用 Bun Compile 生成不依赖目标机器预装 Bun 或 `node_modules` 的单文件程序。两个
+项目使用 Bun Compile 生成不依赖目标机器预装 Bun 或 `node_modules` 的单文件程序。全部
 gRPC Proto 通过 Bun embedded files 固化在程序内部，部署时不需要额外复制 `proto/`。
 
 编译当前平台：
@@ -152,6 +153,8 @@ ADMIN_PASSWORD=替换为足够长的随机密码
 ```toml
 [environment.endpoint]
 auth_url = "https://auth.example.com:50051"
+# Lore 0.13.0+ 可选：启用 lore.user.v1 用户目录与 `lore repository rename` 支持。
+user_url = "https://auth.example.com:50051"
 
 [server.auth]
 jwt_issuer = "https://auth.example.com:8080"
@@ -161,7 +164,7 @@ jwt_audience = ["lore.example.com"]
 endpoint = "https://auth.example.com:8080/.well-known/jwks.json"
 ```
 
-修改后重启 Lore Server。服务端会向客户端发布 `environment.endpoint.auth_url`，校验 JWT 的签发者和受众，并从 JWKS 获取签名公钥。
+修改后重启 Lore Server。服务端会向客户端发布 `environment.endpoint.auth_url`（以及配置后的 `user_url`），校验 JWT 的签发者和受众，并从 JWKS 获取签名公钥。
 
 ### Lore Client
 
@@ -173,7 +176,7 @@ endpoint = "https://auth.example.com:8080/.well-known/jwks.json"
 
 旧仓库的数据不需要重建或重新上传，但启用 JWT 认证前必须把每个现有仓库登记为认证资源，并给普通用户分配权限。迁移存在一个需要特别注意的引导依赖：
 
-> Lore Server 配置 `auth_url` 后，`lore repository list` 也会先调用认证服务的 `LookupUserPermissions`，因此只能列出已经登记且当前用户有权访问的资源。直接在服务器上执行命令不会绕过认证，也无法发现尚未登记的旧仓库。
+> Lore Server 配置 `auth_url`（或 `user_url`）后，`lore repository list` 也会先调用认证/注册服务的 `LookupUserPermissions` 或 `RepositoryList`，因此只能列出已经登记且当前用户有权访问的资源。直接在服务器上执行命令不会绕过认证，也无法发现尚未登记的旧仓库。
 
 ### 迁移前准备
 
@@ -213,7 +216,7 @@ repository-name (0194b726b34e72b0b45550b88a967076)
 如果 Lore Server 已经配置了认证，则按以下顺序临时枚举完整清单：
 
 1. 停止正式 Lore Server。
-2. 备份配置，并临时移除或注释 `[environment.endpoint]` 中的 `auth_url`。
+2. 备份配置，并临时移除或注释 `[environment.endpoint]` 中的 `auth_url`（以及 `user_url`）。
 3. 保持原存储配置不变，仅在回环地址启动单个 Lore Server 实例。
 4. 执行 `lore repository list lore://127.0.0.1:41337` 并保存完整输出。
 5. 停止临时实例，在恢复正式认证配置前不要再次启动其他实例。
@@ -235,11 +238,15 @@ repository-name (0194b726b34e72b0b45550b88a967076)
 5. 给每个普通用户分配所需权限：
    - `read`：浏览、Clone、读取仓库内容。
    - `write`：Push 和其他仓库写入操作；通常与 `read` 一起授予。
+   - `owner`：仓库所有者权限（删除、重命名、强制解锁、分支保护管理、修改 `unmergeable` 元数据等）。
    - `admin`：仓库级管理操作，只授予需要管理资源的用户。
+   - `push-protected`：向受保护分支推送（`write` 与 `admin` 均不隐含此权限）。
+   - `set-protected`：无需 `owner`/`admin` 即可设置或取消分支保护（需配合 `write`，Lore 0.15.0+）。
    - `obliterate`：`lore file obliterate` 擦除仓库内容所必需；缺失时该命令在服务端返回 permission denied。
    - `migrate`：Lore `LockService.AdminLock` 应用管理员锁所需；目前没有对应的 CLI 入口，内部管理工具会用到。
+   - `presign`：签发预签名下载 URL 所需（Lore 0.13.0 起生效）。
 
-认证服务管理员对所有**已登记**资源隐式拥有上述五项权限，但仍无法访问未登记资源。迁移验证应至少使用一个普通用户，避免管理员的隐式权限掩盖漏配。
+认证服务管理员对所有**已登记**资源隐式拥有上述九项权限，但仍无法访问未登记资源。迁移验证应至少使用一个普通用户，避免管理员的隐式权限掩盖漏配。
 
 ### 第三步：启用 JWT 验证
 
@@ -257,6 +264,7 @@ LORE_ENVIRONMENT=production
 ```toml
 [environment.endpoint]
 auth_url = "https://auth.example.com:50051"
+user_url = "https://auth.example.com:50051"
 
 [server.auth]
 jwt_issuer = "https://auth.example.com:8080"
@@ -306,8 +314,6 @@ endpoint = "https://auth.example.com:8080/.well-known/jwks.json"
 | Lore Server 启动报 `EndpointUnresolvable` | 是否删除了 `[server.auth.jwk].endpoint`。Lore 0.10.0 起会在该配置缺席时尝试 OIDC discovery（请求 `<iss>/.well-known/openid-configuration`），而本服务不提供该文档 |
 | Lore Server 启动报 `auth_url ... but [server.auth] is not` | `auth_url` 必须与 `[server.auth]` 同时存在。Lore 0.10.0 起这种组合会拒绝启动，回滚时需连同 `auth_url` 一起注释 |
 
-Lore 0.10.0 鉴权变更的完整评估见 [docs/note/lore-0.10.0-impact.md](docs/note/lore-0.10.0-impact.md)。
-
 若必须回滚，停止 Lore Server，恢复迁移前的无认证配置后再启动。认证服务中新增的资源和权限不会修改 Lore 仓库数据，可以保留供下一次迁移继续使用。
 
 ## Docker
@@ -323,7 +329,7 @@ docker compose logs -f lore-auth
 
 ### Lore Server + Lore Auth 一键联动预设
 
-项目另提供 `docker-compose.lore-stack.yml`，可同时启动 Lore Server、Lore Auth 和一次性配置初始化容器。该预设会从同一个 `LORE_EXTERNAL_HOST` 推导证书 SAN、浏览器地址、JWT issuer/audience、Auth gRPC 地址和 Lore Server JWKS 配置，适合 `192.168.1.2` 一类内网 IP 部署。
+项目另提供 `docker-compose.lore-stack.yml`，可同时启动 Lore Server、Lore Auth 和一次性配置初始化容器。该预设会从同一个 `LORE_EXTERNAL_HOST` 推导证书 SAN、浏览器地址、JWT issuer/audience、Auth/User gRPC 地址和 Lore Server JWKS 配置，适合 `192.168.1.2` 一类内网 IP 部署。
 
 ```bash
 cp .env.lore-stack.example .env.lore-stack
@@ -331,7 +337,7 @@ cp .env.lore-stack.example .env.lore-stack
 docker compose --env-file .env.lore-stack -f docker-compose.lore-stack.yml up -d --build
 ```
 
-默认 `LORE_TLS_MODE=auto`：初始化容器会创建持久化本地 CA，并签发覆盖外部 IP、`lore-auth`、`lore-server`、`localhost` 的证书。证书保存在 Docker 命名卷中，普通重启不会轮换。Lore Server 默认拉取 `ghcr.io/arnochenfx/lore-server:latest`，该镜像由仓库中的手动 GitHub Actions 工作流从 Epic Games 官方源码构建。工作流另会每日自动发布 `nightly`（上游 `main` 最新提交）、`stable`（最新正式版，如 `v0.8.6`）及同步版本标签 `v0.8.6` / `0.8.6` / `0.8` / `0` 与不可变 `sha-<short>` 标签。
+默认 `LORE_TLS_MODE=auto`：初始化容器会创建持久化本地 CA，并签发覆盖外部 IP、`lore-auth`、`lore-server`、`localhost` 的证书。证书保存在 Docker 命名卷中，普通重启不会轮换。Lore Server 默认拉取 `ghcr.io/arnochenfx/lore-server:stable`，该镜像由仓库中的 GitHub Actions 工作流从 Epic Games 官方源码自动构建。工作流另会每日自动发布 `nightly` / `latest`（上游 `main` 最新提交）、同步版本标签（如 `v0.16.0` / `0.16.0` / `0.16` / `0`）以及不可变 `sha-<short>` 标签。
 
 启动后常用地址（以 `192.168.1.2` 为例）：
 
@@ -419,9 +425,9 @@ services:
 
 ![管理面板](docs/assets/admin-panel.png)
 
-管理后台位于 `/admin`。管理员登录卡片在页面中居中显示，进入控制台后自动恢复紧凑的管理布局。仓库、用户、权限选项与保存按钮在桌面端显示于同一配置行。管理页面和浏览器认证页默认显示英文，用户可在页面顶部切换中文；语言选择通过 `localStorage` 记住。管理页面还提供亮色与暗色模式，暗色模式使用中性暗灰背景，并在首次访问时跟随系统主题。Access Token 与 Refresh Token 只保存在当前标签页的 `sessionStorage` 中，关闭标签页或退出登录后会被清除。
+管理后台位于 `/admin`。管理员登录卡片在页面中居中显示，进入控制台后提供概览指标、角色快捷预设、分组排列的 9 项 Lore 权限矩阵以及仓库内联重命名。管理页面和浏览器认证页默认显示英文，用户可在页面顶部切换中文；语言选择通过 `localStorage` 记住。管理页面还提供亮色与暗色模式，暗色模式使用中性暗灰背景，并在首次访问时跟随系统主题。Access Token 与 Refresh Token 只保存在当前标签页的 `sessionStorage` 中，关闭标签页或退出登录后会被清除。
 
-通过 Lore ReBAC 创建的新仓库会自动登记，创建者取得 `read`、`write`、`admin`、`obliterate` 和 `migrate`。对启用认证前已经存在的仓库：
+通过 Lore ReBAC 或 `lore.user.v1.RepositoryRegistryService` 创建的新仓库会自动登记，创建者取得全部九项权限（`read`、`write`、`owner`、`admin`、`push-protected`、`set-protected`、`obliterate`、`migrate`、`presign`）。对启用认证前已经存在的仓库：
 
 1. 找到 32 位十六进制 Lore Repository ID。
 2. 在管理后台登记 `urc-<repository-id>`。
@@ -446,16 +452,19 @@ services:
 | `GET/POST` | `/admin/users` | 管理员 Bearer | 列出或创建用户 |
 | `DELETE` | `/admin/users/:username` | 管理员 Bearer | 删除用户 |
 | `GET/POST` | `/admin/resources` | 管理员 Bearer | 列出或登记仓库 |
+| `PATCH` | `/admin/resources/:id` | 管理员 Bearer | 重命名已登记仓库 |
 | `PUT` | `/admin/resources/:id/users/:username` | 管理员 Bearer | 覆盖仓库权限 |
 
 ## gRPC API
 
-两个服务使用 `proto/` 中的定义：
+所有服务使用 `proto/` 中的定义：
 
-- `ucs.auth.UrcAuthApi`：浏览器会话、Token 交换、权限查询和用户查询
-- `ucs.auth.RebacApi`：Lore 仓库资源创建与删除
+- `epic_urc.UrcAuthApi`：浏览器会话、Token 交换（含 `allow_partial_resources`）、权限查询和兼容用户查询
+- `ucs.auth.RebacApi`：兼容的 Lore 仓库资源创建与删除
+- `lore.user.v1.UserService`：用户目录查询（`UserGet`、`UserFind`）
+- `lore.user.v1.RepositoryRegistryService`：流式仓库清单（`RepositoryList`）、登记（`RepositoryRegister`）、重命名（`RepositoryRename`）与注销（`RepositoryUnregister`）
 
-`RefreshAuthSession` 和 API Key 交换当前返回 `UNIMPLEMENTED`。本项目固定的 Lore 客户端不会在浏览器登录中发送 Refresh Token；AuthN Token 过期后需要重新认证。管理 API 使用的 REST Refresh Token 轮换不受影响。
+`RefreshAuthSession` 和 API Key 交换当前返回 `UNIMPLEMENTED`。Lore `UcsAuthentication` 客户端不会在浏览器登录中发送 Refresh Token；AuthN Token 过期后需要重新认证。管理 API 使用的 REST Refresh Token 轮换不受影响。
 
 ## 配置参数
 
@@ -464,10 +473,10 @@ services:
 | `HOST` | `0.0.0.0` | HTTP 绑定地址 |
 | `PORT` | `8080` | HTTP/HTTPS 端口 |
 | `GRPC_HOST` | `0.0.0.0` | gRPC 绑定地址 |
-| `GRPC_PORT` | `50051` | gRPC Auth/ReBAC 端口 |
+| `GRPC_PORT` | `50051` | gRPC Auth/User/ReBAC 端口 |
 | `PUBLIC_BASE_URL` | `JWT_ISSUER` | 浏览器可访问的登录 Origin |
 | `JWT_ISSUER` | `http://localhost:8080` | JWT `iss` |
-| `JWT_AUDIENCE` | `localhost` | 逗号分隔的 JWT 受众 |
+| `JWT_AUDIENCE` | `127.0.0.1` | 逗号分隔的 JWT 受众（含点号的域名/IP 或 `https://` URL） |
 | `LORE_ENVIRONMENT` | `local` | JWT `env` Claim |
 | `TOKEN_TTL` | `864000` | JWT 有效期（秒，默认 10 天）；参见 [Token 有效期](#token-有效期) |
 | `REFRESH_TOKEN_TTL` | `604800` | REST Refresh Token 有效期 |

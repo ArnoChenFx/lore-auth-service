@@ -23,7 +23,7 @@ services:
       # This checked-in configuration is for local API development. A real Lore Client login
       # requires a trusted TLS certificate and an HTTPS gRPC auth URL; see README.md.
       JWT_ISSUER: "http://localhost:8080"
-      JWT_AUDIENCE: "localhost"
+      JWT_AUDIENCE: "127.0.0.1"
       PUBLIC_BASE_URL: "http://localhost:8080"
       GRPC_PORT: "50051"
       LORE_ENVIRONMENT: "local"

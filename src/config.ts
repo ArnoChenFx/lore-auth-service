@@ -126,8 +126,8 @@ export function loadConfig(): AppConfig {
     grpcHost: env("GRPC_HOST", "0.0.0.0"),
     grpcPort: envInt("GRPC_PORT", 50051),
     issuer,
-    // 默认 localhost 只服务本机开发；真实部署必须显式填写 Lore Server 域名。
-    audience: envList("JWT_AUDIENCE", ["localhost"]),
+    // Lore 0.11.0+ 要求 aud 为 https URL 或含点号的域名/IP；127.0.0.1 仅用于本机开发，真实部署必须显式填写 Lore Server 域名或 IP。
+    audience: envList("JWT_AUDIENCE", ["127.0.0.1"]),
     publicBaseUrl: env("PUBLIC_BASE_URL", issuer).replace(/\/+$/, ""),
     environment: env("LORE_ENVIRONMENT", "local"),
     // 默认保持登录 10 天；部署方仍可通过 TOKEN_TTL 按需缩短或延长。
