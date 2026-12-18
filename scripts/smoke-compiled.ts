@@ -85,11 +85,15 @@ try {
     status?: string;
     auth_service?: boolean;
     rebac_service?: boolean;
+    user_service?: boolean;
+    repository_registry_service?: boolean;
   };
   if (
     protoStatus.status !== "ok" ||
     protoStatus.auth_service !== true ||
-    protoStatus.rebac_service !== true
+    protoStatus.rebac_service !== true ||
+    protoStatus.user_service !== true ||
+    protoStatus.repository_registry_service !== true
   ) {
     throw new Error(`嵌入 Proto 返回了无效状态：${protoOutput.trim()}`);
   }

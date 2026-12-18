@@ -74,8 +74,16 @@ describe("browser authentication session", () => {
     const permissions = getUserResourcePermissions(database.path, user);
     expect(permissions).toHaveLength(1);
     expect(permissions[0]?.resource_id).toBe(resourceId);
-    expect([...permissions[0]!.permission].sort()).toEqual(
-      ["admin", "migrate", "obliterate", "read", "write"],
-    );
+    expect([...permissions[0]!.permission].sort()).toEqual([
+      "admin",
+      "migrate",
+      "obliterate",
+      "owner",
+      "presign",
+      "push-protected",
+      "read",
+      "set-protected",
+      "write",
+    ]);
   });
 });

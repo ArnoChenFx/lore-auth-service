@@ -1,16 +1,17 @@
 # Lore Auth Service
 
-Lore Auth Service is a TypeScript/Bun implementation of <a href="https://github.com/EpicGames/lore">Epic Games Lore</a>'s native browser authentication and repository authorization protocols. It exposes the `ucs.auth.UrcAuthApi` and `ucs.auth.RebacApi` gRPC services, issues Lore-compatible RS256 JWTs, publishes JWKS, and provides a small browser administration panel.
+Lore Auth Service is a TypeScript/Bun implementation of <a href="https://github.com/EpicGames/lore">Epic Games Lore</a>'s native browser authentication, user directory, and repository authorization protocols. It exposes the `epic_urc.UrcAuthApi`, `ucs.auth.RebacApi`, `lore.user.v1.UserService`, and `lore.user.v1.RepositoryRegistryService` gRPC services, issues Lore-compatible RS256 JWTs, publishes JWKS, and provides a lightweight browser administration panel.
 
 [中文文档](README-zh.md)
 
 ## What is implemented
 
 - Native Lore browser login: start session, open login page, poll, and receive an AuthN token
-- AuthN and repository-scoped AuthZ JWTs with all claims required by Lore
-- Repository discovery through `LookupUserPermissions`
-- Resource creation/deletion through Lore ReBAC
-- Per-user `read`, `write`, `admin`, `obliterate`, and `migrate` repository permissions
+- AuthN and repository-scoped AuthZ JWTs with all claims required by Lore (including `allow_partial_resources` multiresource exchanges)
+- Repository discovery through `LookupUserPermissions` and `lore.user.v1.RepositoryRegistryService.RepositoryList`
+- Resource creation, rename (`lore repository rename`), and deletion through `lore.user.v1.RepositoryRegistryService` and legacy Lore ReBAC
+- User directory lookups through `lore.user.v1.UserService` (`UserGet` / `UserFind`) and legacy `UrcAuthApi`
+- Per-user `read`, `write`, `owner`, `admin`, `push-protected`, `set-protected`, `obliterate`, `migrate`, and `presign` repository permissions
 - Username/password users with scrypt password hashing
 - JWKS verification for Lore Server
 - REST access/refresh tokens for the administration panel and API clients
@@ -71,7 +72,7 @@ The default gRPC endpoint is insecure and intended only for automated tests and 
 ## Cross-platform executables
 
 The project uses Bun Compile to produce standalone executables that do not require Bun,
-Node.js, or `node_modules` on the target machine. Both gRPC Proto files are embedded in
+Node.js, or `node_modules` on the target machine. All gRPC Proto files are embedded in
 the executable through Bun embedded files, so the `proto/` directory does not need to be
 copied during deployment.
 
@@ -157,6 +158,8 @@ Add these values to the Lore Server override TOML:
 ```toml
 [environment.endpoint]
 auth_url = "https://auth.example.com:50051"
+# Optional for Lore 0.13.0+: enables lore.user.v1 user directory and `lore repository rename`.
+user_url = "https://auth.example.com:50051"
 
 [server.auth]
 jwt_issuer = "https://auth.example.com:8080"
@@ -166,7 +169,7 @@ jwt_audience = ["lore.example.com"]
 endpoint = "https://auth.example.com:8080/.well-known/jwks.json"
 ```
 
-Restart Lore Server after changing authentication settings. The server advertises `environment.endpoint.auth_url` to Lore clients, verifies JWT issuer/audience, and fetches signing keys from JWKS.
+Restart Lore Server after changing authentication settings. The server advertises `environment.endpoint.auth_url` (and `user_url` when set) to Lore clients, verifies JWT issuer/audience, and fetches signing keys from JWKS.
 
 ### Lore Client
 
@@ -178,7 +181,7 @@ The previous `MissingToken` server log means the client reached Lore Server with
 
 Existing repository data does not need to be rebuilt or uploaded again. Before JWT authentication is enabled, however, every existing repository must be registered as an auth resource and ordinary users must receive explicit permissions. The migration has an important bootstrap dependency:
 
-> After Lore Server is configured with `auth_url`, `lore repository list` also calls the auth service's `LookupUserPermissions` first. It can therefore return only resources that are already registered and visible to the current user. Running the command on the server does not bypass authentication and cannot discover an unregistered legacy repository.
+> After Lore Server is configured with `auth_url` (or `user_url`), `lore repository list` calls the auth/registry service first (`LookupUserPermissions` or `RepositoryList`). It can therefore return only resources that are already registered and visible to the current user. Running the command on the server does not bypass authentication and cannot discover an unregistered legacy repository.
 
 ### Preparation
 
@@ -221,7 +224,7 @@ repository-name (0194b726b34e72b0b45550b88a967076)
 If Lore Server already has authentication configured, enumerate the complete inventory in this order:
 
 1. Stop the production Lore Server.
-2. Back up the configuration and temporarily remove or comment out `auth_url` under `[environment.endpoint]`.
+2. Back up the configuration and temporarily remove or comment out `auth_url` (and `user_url` if set) under `[environment.endpoint]`.
 3. Keep the original storage configuration and start exactly one Lore Server instance bound only to loopback.
 4. Run `lore repository list lore://127.0.0.1:41337` and save the complete output.
 5. Stop the temporary instance. Do not start any other instance before restoring the production authentication configuration.
@@ -243,11 +246,15 @@ If the server container does not include the `lore` CLI, use a matching CLI on t
 5. Assign each ordinary user the required permissions:
    - `read`: browse, clone, and read repository content.
    - `write`: push and other repository writes; normally grant it together with `read`.
+   - `owner`: repository ownership (delete, rename, force-unlock, branch protection management, and `unmergeable` metadata edits).
    - `admin`: repository-level administration; grant it only to users who manage the resource.
+   - `push-protected`: push directly to protected branches (not implied by `write` or `admin`).
+   - `set-protected`: protect or unprotect branches without holding `owner` or `admin` (requires `write`, Lore 0.15.0+).
    - `obliterate`: required by `lore file obliterate`; without it the server answers permission denied.
    - `migrate`: required by Lore `LockService.AdminLock` to apply admin locks; no CLI entry point today, but internal management tooling uses it.
+   - `presign`: vend presigned content URLs (required since Lore 0.13.0).
 
-Auth service administrators implicitly receive all five permissions for every **registered** resource, but they still cannot access an unregistered resource. Validate the migration with at least one ordinary user so that administrator privileges do not hide missing assignments.
+Auth service administrators implicitly receive all nine permissions for every **registered** resource, but they still cannot access an unregistered resource. Validate the migration with at least one ordinary user so that administrator privileges do not hide missing assignments.
 
 ### Step 3: Enable JWT verification
 
@@ -265,6 +272,7 @@ Then restore or add the Lore Server configuration:
 ```toml
 [environment.endpoint]
 auth_url = "https://auth.example.com:50051"
+user_url = "https://auth.example.com:50051"
 
 [server.auth]
 jwt_issuer = "https://auth.example.com:8080"
@@ -314,8 +322,6 @@ Common migration failures:
 | Lore Server exits with `EndpointUnresolvable` | Whether `[server.auth.jwk].endpoint` was removed. Since Lore 0.10.0 a missing endpoint triggers OIDC discovery (`<iss>/.well-known/openid-configuration`), which this service does not serve |
 | Lore Server exits with `auth_url ... but [server.auth] is not` | `auth_url` must be set together with `[server.auth]`. Since Lore 0.10.0 this pairing refuses to start, so a rollback must comment out `auth_url` as well |
 
-See [docs/note/lore-0.10.0-impact.md](docs/note/lore-0.10.0-impact.md) for the full assessment of the Lore 0.10.0 authorization changes.
-
 To roll back, stop Lore Server, restore the previous unauthenticated configuration, and start it again. Resources and permissions added to the auth service do not modify Lore repository data and may remain in place for the next migration attempt.
 
 ## Docker
@@ -331,7 +337,7 @@ It exposes HTTP on `8080` and gRPC on `50051`, and persists `/app/keys` and `/ap
 
 ### One-command Lore Server + Lore Auth stack
 
-`docker-compose.lore-stack.yml` starts Lore Server, Lore Auth, and a one-shot configuration initializer. A single `LORE_EXTERNAL_HOST` value drives certificate SANs, the browser URL, JWT issuer/audience, Auth gRPC URL, and the Lore Server JWKS configuration. This supports LAN deployments addressed by an IP such as `192.168.1.2`.
+`docker-compose.lore-stack.yml` starts Lore Server, Lore Auth, and a one-shot configuration initializer. A single `LORE_EXTERNAL_HOST` value drives certificate SANs, the browser URL, JWT issuer/audience, Auth/User gRPC URLs, and the Lore Server JWKS configuration. This supports LAN deployments addressed by an IP such as `192.168.1.2`.
 
 ```bash
 cp .env.lore-stack.example .env.lore-stack
@@ -339,9 +345,9 @@ cp .env.lore-stack.example .env.lore-stack
 docker compose --env-file .env.lore-stack -f docker-compose.lore-stack.yml up -d --build
 ```
 
-The default `LORE_TLS_MODE=auto` creates a persistent local CA and a certificate covering the external host plus the internal Compose service names. Lore Server trusts that CA automatically. The default Lore Server image is `ghcr.io/arnochenfx/lore-server:latest`, built manually by this repository's GitHub Actions workflow from Epic Games' official source. The workflow also publishes `nightly` (daily build of upstream `main`), `stable` (latest stable release), synced version tags such as `v0.8.6` / `0.8.6` / `0.8` / `0`, and immutable `sha-<short>` tags. Each Lore Client machine must still import the exported `ca.pem` into its operating-system trust store; Compose intentionally does not perform this privileged host operation. See [README-zh.md](README-zh.md) for addresses, CA export steps, custom certificate mode, and operational notes.
+The default `LORE_TLS_MODE=auto` creates a persistent local CA and a certificate covering the external host plus the internal Compose service names. Lore Server trusts that CA automatically. The default Lore Server image is `ghcr.io/arnochenfx/lore-server:stable`, built automatically by this repository's GitHub Actions workflow from Epic Games' official source. The workflow also publishes `nightly` / `latest` (daily build of upstream `main`), synced version tags such as `v0.16.0` / `0.16.0` / `0.16` / `0`, and immutable `sha-<short>` tags. Each Lore Client machine must still import the exported `ca.pem` into its operating-system trust store; Compose intentionally does not perform this privileged host operation. See [README-zh.md](README-zh.md) for addresses, CA export steps, custom certificate mode, and operational notes.
 
-The initializer only creates or replaces `stack.toml` in `LORE_SERVER_CONFIG_DIR`; it never reads, copies, modifies, migrates, or deletes `local.toml`. Place an optional user-maintained `local.toml` in that directory to add telemetry or other Lore Server overrides. Lore loads it after `stack.toml`. Avoid overriding the generated authentication, JWT, JWKS, storage, and certificate tables.
+The initializer only creates or replaces `stack.toml` in `LORE_SERVER_CONFIG_DIR`; it never reads, copies, modifies, or deletes `local.toml`. Place an optional user-maintained `local.toml` in that directory to add telemetry or other Lore Server overrides. Lore loads it after `stack.toml`. Avoid overriding the generated authentication, JWT, JWKS, storage, and certificate tables.
 
 For production, mount certificates read-only and override the public values:
 
@@ -369,9 +375,9 @@ Alternatively, terminate HTTPS and gRPC TLS at a reverse proxy. The public gRPC 
 
 ![Admin Panel](docs/assets/admin-panel.png)
 
-The administration panel is available at `/admin`. The administrator sign-in card is centered on the page, and a compact administration layout is restored after sign-in. The repository, user, permission controls, and save button share one configuration row on desktop screens. The administration and browser authentication pages display English by default and provide a language switch at the top of the page; the selected language is saved in `localStorage`. The administration page also supports light and dark themes, uses neutral dark-gray backgrounds in dark mode, and follows the system theme on the first visit. Access and refresh tokens live only in the current tab's `sessionStorage` and are removed when the tab closes or the operator signs out.
+The administration panel is available at `/admin`. The administrator sign-in card is centered on the page, and a structured administration layout is restored after sign-in, with summary metrics, quick role presets, a grouped permission matrix covering all nine Lore actions, and inline repository renaming. The administration and browser authentication pages display English by default and provide a language switch at the top of the page; the selected language is saved in `localStorage`. The administration page also supports light and dark themes, uses neutral dark-gray backgrounds in dark mode, and follows the system theme on the first visit. Access and refresh tokens live only in the current tab's `sessionStorage` and are removed when the tab closes or the operator signs out.
 
-New repositories created through Lore ReBAC are registered automatically and their creator receives `read`, `write`, `admin`, `obliterate`, and `migrate`. For repositories that existed before auth was enabled:
+New repositories created through Lore ReBAC or `lore.user.v1.RepositoryRegistryService` are registered automatically and their creator receives all nine owner permissions (`read`, `write`, `owner`, `admin`, `push-protected`, `set-protected`, `obliterate`, `migrate`, and `presign`). For repositories that existed before auth was enabled:
 
 1. Find the 32-hex-character Lore Repository ID.
 2. Register `urc-<repository-id>` in the administration panel.
@@ -396,16 +402,19 @@ Administrators have implicit access to all registered repositories. Ordinary use
 | `GET/POST` | `/admin/users` | admin Bearer | List/create users |
 | `DELETE` | `/admin/users/:username` | admin Bearer | Delete a user |
 | `GET/POST` | `/admin/resources` | admin Bearer | List/register repositories |
+| `PATCH` | `/admin/resources/:id` | admin Bearer | Rename a registered repository |
 | `PUT` | `/admin/resources/:id/users/:username` | admin Bearer | Replace repository permissions |
 
 ## gRPC API
 
-Both services use the definitions in `proto/`:
+All services use the definitions in `proto/`:
 
-- `ucs.auth.UrcAuthApi`: browser sessions, token exchange, permission lookup, and user lookup
-- `ucs.auth.RebacApi`: Lore repository resource creation and deletion
+- `epic_urc.UrcAuthApi`: browser sessions, token exchange (including `allow_partial_resources`), permission lookup, and legacy user lookup
+- `ucs.auth.RebacApi`: legacy Lore repository resource creation and deletion
+- `lore.user.v1.UserService`: user directory lookups (`UserGet`, `UserFind`)
+- `lore.user.v1.RepositoryRegistryService`: streaming repository catalog (`RepositoryList`), registration (`RepositoryRegister`), rename (`RepositoryRename`), and unregistration (`RepositoryUnregister`)
 
-`RefreshAuthSession` and API-key exchange return `UNIMPLEMENTED`. The fixed Lore client used by this project does not send refresh tokens during browser login; users authenticate again after the AuthN token expires. REST refresh-token rotation remains supported for the administration API.
+`RefreshAuthSession` and API-key exchange return `UNIMPLEMENTED`. The Lore `UcsAuthentication` client does not send refresh tokens during browser login; users authenticate again after the AuthN token expires. REST refresh-token rotation remains supported for the administration API.
 
 ## Configuration
 
@@ -414,10 +423,10 @@ Both services use the definitions in `proto/`:
 | `HOST` | `0.0.0.0` | HTTP bind address |
 | `PORT` | `8080` | HTTP/HTTPS port |
 | `GRPC_HOST` | `0.0.0.0` | gRPC bind address |
-| `GRPC_PORT` | `50051` | gRPC Auth/ReBAC port |
+| `GRPC_PORT` | `50051` | gRPC Auth/User/ReBAC port |
 | `PUBLIC_BASE_URL` | `JWT_ISSUER` | Browser-visible login origin |
 | `JWT_ISSUER` | `http://localhost:8080` | JWT `iss` |
-| `JWT_AUDIENCE` | `localhost` | Comma-separated JWT audiences |
+| `JWT_AUDIENCE` | `127.0.0.1` | Comma-separated JWT audiences (dotted hostname/IP or `https://` URL) |
 | `LORE_ENVIRONMENT` | `local` | JWT `env` claim |
 | `TOKEN_TTL` | `864000` | JWT lifetime in seconds, 10 days by default; see [Token lifetime](#token-lifetime) |
 | `REFRESH_TOKEN_TTL` | `604800` | REST refresh-token lifetime |

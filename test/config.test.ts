@@ -104,10 +104,12 @@ describe("administrator password configuration", () => {
     expect(config.allowInsecureDefaultAdminPassword).toBe(false);
   });
 
-  test("keeps the documented ten-day access token lifetime by default", () => {
+  test("keeps the documented ten-day access token lifetime and dotted loopback audience by default", () => {
     process.env.ADMIN_PASSWORD = "correct horse battery";
 
-    expect(loadConfig().tokenTtl).toBe(10 * 24 * 60 * 60);
+    const config = loadConfig();
+    expect(config.tokenTtl).toBe(10 * 24 * 60 * 60);
+    expect(config.audience).toEqual(["127.0.0.1"]);
   });
 });
 

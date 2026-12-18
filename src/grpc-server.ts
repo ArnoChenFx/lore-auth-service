@@ -1,5 +1,5 @@
 /**
- * grpc-server.ts — Lore UrcAuthApi 与 RebacApi 的原生 gRPC 实现
+ * grpc-server.ts — Lore UrcAuthApi、RebacApi 与 lore.user.v1 的原生 gRPC 实现
  *
  * Proto 文件固定复制自当前 Lore 版本。这里使用动态加载避免生成代码漂移；所有字段
  * 保持 snake_case，与 Lore Proto 一致，HTTP/2 线协议仍由 grpc-js 正常编码。
@@ -14,6 +14,7 @@ import {
   type ServiceDefinition,
   type ServiceClientConstructor,
   type ServerUnaryCall,
+  type ServerWritableStream,
   type ServiceError,
   type UntypedServiceImplementation,
   type sendUnaryData,
@@ -27,11 +28,11 @@ import { fileURLToPath } from "url";
 // 中的源文件；Bun Compile 会把路径改写为 $bunfs 内部路径，proto-loader 可照常读取。
 import authProtoPath from "../proto/auth_api.proto" with { type: "file" };
 import rebacProtoPath from "../proto/rebac_api.proto" with { type: "file" };
+import userProtoPath from "../proto/user.proto" with { type: "file" };
 
 import { isStandaloneExecutable } from "./build-environment";
 import type { AuthServiceContext } from "./context";
 import {
-  OWNER_PERMISSIONS,
   createAuthSession,
   createResource,
   deleteResource,
@@ -42,6 +43,8 @@ import {
   getUserByUsername,
   getUserResourcePermissions,
   hasResourcePermission,
+  renameResource,
+  type AuthResource,
   type ResourcePermission,
   type User,
 } from "./db";
@@ -56,6 +59,10 @@ type UnaryCall<Request = Record<string, unknown>> = ServerUnaryCall<
   Request,
   Record<string, unknown>
 >;
+type WritableCall<Request = Record<string, unknown>> = ServerWritableStream<
+  Request,
+  Record<string, unknown>
+>;
 type UnaryCallback<Response = Record<string, unknown>> = sendUnaryData<Response>;
 
 interface AuthApiPackage extends GrpcObject {
@@ -66,9 +73,16 @@ interface RebacApiPackage extends GrpcObject {
   RebacApi: ServiceClientConstructor;
 }
 
+interface LoreUserV1Package extends GrpcObject {
+  UserService: ServiceClientConstructor;
+  RepositoryRegistryService: ServiceClientConstructor;
+}
+
 interface LoadedLoreProto {
   authService: ServiceDefinition;
   rebacService: ServiceDefinition;
+  userService: ServiceDefinition;
+  repositoryRegistryService: ServiceDefinition;
 }
 
 export interface RunningGrpcServer {
@@ -82,17 +96,18 @@ export interface RunningGrpcServer {
  * 普通 Bun 环境直接读取仓库中的 Proto，便于开发和测试时观察源文件变更；
  * Bun Compile 产物则只使用 `with { type: "file" }` 生成的 `$bunfs` 内嵌路径。
  */
-function loreProtoPaths(): [string, string] {
+function loreProtoPaths(): [string, string, string] {
   if (isStandaloneExecutable) {
-    if (Bun.embeddedFiles.length < 2) {
-      throw new Error("Standalone executable does not contain both embedded Proto files");
+    if (Bun.embeddedFiles.length < 3) {
+      throw new Error("Standalone executable does not contain all embedded Proto files");
     }
-    return [authProtoPath, rebacProtoPath];
+    return [authProtoPath, rebacProtoPath, userProtoPath];
   }
 
   return [
     fileURLToPath(new URL("../proto/auth_api.proto", import.meta.url)),
     fileURLToPath(new URL("../proto/rebac_api.proto", import.meta.url)),
+    fileURLToPath(new URL("../proto/user.proto", import.meta.url)),
   ];
 }
 
@@ -108,12 +123,22 @@ export function loadLoreProto(): LoadedLoreProto {
   const epicUrc = root.epic_urc as AuthApiPackage | undefined;
   const ucs = root.ucs as GrpcObject | undefined;
   const ucsAuth = ucs?.auth as RebacApiPackage | undefined;
-  if (!epicUrc?.UrcAuthApi?.service || !ucsAuth?.RebacApi?.service) {
+  const lore = root.lore as GrpcObject | undefined;
+  const loreUser = lore?.user as GrpcObject | undefined;
+  const loreUserV1 = loreUser?.v1 as LoreUserV1Package | undefined;
+  if (
+    !epicUrc?.UrcAuthApi?.service ||
+    !ucsAuth?.RebacApi?.service ||
+    !loreUserV1?.UserService?.service ||
+    !loreUserV1?.RepositoryRegistryService?.service
+  ) {
     throw new Error("Lore authentication Proto services could not be loaded");
   }
   return {
     authService: epicUrc.UrcAuthApi.service,
     rebacService: ucsAuth.RebacApi.service,
+    userService: loreUserV1.UserService.service,
+    repositoryRegistryService: loreUserV1.RepositoryRegistryService.service,
   };
 }
 
@@ -137,26 +162,41 @@ async function userFromToken(
   return getUserById(context.config.dbPath, Number(payload.sub));
 }
 
-async function requireCaller(
+async function requireCallerFromMetadata(
   context: AuthServiceContext,
-  call: UnaryCall,
+  metadata: Metadata,
 ): Promise<User> {
-  const user = await userFromToken(context, metadataBearer(call.metadata));
+  const user = await userFromToken(context, metadataBearer(metadata));
   if (!user) throw grpcError(status.UNAUTHENTICATED, "Valid Authorization Bearer token required");
   return user;
 }
 
-function asUserToken(token: string, user: User, expiresAtMs: number): Record<string, unknown> {
+async function requireCaller(
+  context: AuthServiceContext,
+  call: UnaryCall,
+): Promise<User> {
+  return requireCallerFromMetadata(context, call.metadata);
+}
+
+function asUserToken(
+  token: string,
+  user: User,
+  expiresAtSeconds: number,
+): Record<string, unknown> {
   return {
     user_token: token,
-    expires_at: expiresAtMs,
+    expires_at: expiresAtSeconds,
     user_id: String(user.id),
     user_name: user.username,
   };
 }
 
-function tokenExpiryMs(context: AuthServiceContext): number {
-  return Date.now() + context.config.tokenTtl * 1000;
+/**
+ * `UrcAuthApi` 的 `UserToken.expires_at` 约定为秒级 Unix 时间戳；上游 Lore 客户端的
+ * `seconds_to_ms` 会将其乘以 1000 转为毫秒。
+ */
+function tokenExpirySeconds(context: AuthServiceContext): number {
+  return Math.floor(Date.now() / 1000) + context.config.tokenTtl;
 }
 
 function validClientState(value: unknown): value is string {
@@ -169,6 +209,52 @@ function validSessionCode(value: unknown): value is string {
 
 function validResourceId(resourceId: string): boolean {
   return /^urc-[0-9a-fA-F]{32}$/.test(resourceId);
+}
+
+function repositoryBytesToResourceId(bytes: unknown): string | null {
+  if (!bytes || !(bytes instanceof Uint8Array || Buffer.isBuffer(bytes))) return null;
+  const buffer = Buffer.from(bytes);
+  if (buffer.length !== 16) return null;
+  if (buffer.every((byte) => byte === 0)) return null;
+  return `urc-${buffer.toString("hex").toLowerCase()}`;
+}
+
+function optionalPartitionToResourceId(bytes: unknown): { valid: boolean; resourceId: string | null } {
+  if (bytes === undefined || bytes === null) return { valid: true, resourceId: null };
+  if (!(bytes instanceof Uint8Array || Buffer.isBuffer(bytes))) {
+    return { valid: false, resourceId: null };
+  }
+  const buffer = Buffer.from(bytes);
+  if (buffer.length === 0) return { valid: true, resourceId: null };
+  if (buffer.length !== 16) return { valid: false, resourceId: null };
+  if (buffer.every((byte) => byte === 0)) return { valid: true, resourceId: null };
+  return { valid: true, resourceId: `urc-${buffer.toString("hex").toLowerCase()}` };
+}
+
+function canAdministerResource(
+  dbPath: string,
+  caller: User,
+  resource: AuthResource,
+): boolean {
+  if (caller.is_admin === 1) return true;
+  if (
+    hasResourcePermission(dbPath, caller, resource.resource_id, "admin") ||
+    hasResourcePermission(dbPath, caller, resource.resource_id, "owner")
+  ) {
+    return true;
+  }
+  return (
+    resource.created_by_user_id === caller.id &&
+    hasResourcePermission(dbPath, caller, resource.resource_id, "write")
+  );
+}
+
+function asLoreUserV1(user: User): Record<string, unknown> {
+  return {
+    id: String(user.id),
+    display_name: user.username,
+    username: user.username,
+  };
 }
 
 function unary<Request, Response>(
@@ -186,6 +272,20 @@ function unary<Request, Response>(
         );
       },
     );
+  };
+}
+
+function serverStreaming<Request>(
+  handler: (call: WritableCall<Request>) => Promise<void> | void,
+): (call: WritableCall<Request>) => void {
+  return (call) => {
+    Promise.resolve(handler(call)).catch((error: unknown) => {
+      const serviceError =
+        error && typeof error === "object" && "code" in error
+          ? (error as ServiceError)
+          : grpcError(status.INTERNAL, "Authentication service operation failed");
+      call.emit("error", serviceError);
+    });
   };
 }
 
@@ -240,7 +340,7 @@ function buildAuthImplementation(
       if (!user) return {};
       const token = await issueAuthenticationToken(context.keys, context.config, user);
       return {
-        user_token: asUserToken(token, user, tokenExpiryMs(context)),
+        user_token: asUserToken(token, user, tokenExpirySeconds(context)),
       };
     }),
 
@@ -271,7 +371,7 @@ function buildAuthImplementation(
       if (!user) throw grpcError(status.UNAUTHENTICATED, "External token is invalid");
       const token = await issueAuthenticationToken(context.keys, context.config, user);
       return {
-        user_token: asUserToken(token, user, tokenExpiryMs(context)),
+        user_token: asUserToken(token, user, tokenExpirySeconds(context)),
       };
     }),
 
@@ -280,7 +380,7 @@ function buildAuthImplementation(
     }),
 
     ExchangeUserTokenForMultiresourceToken: unary<
-      { resource_id?: string[] },
+      { resource_id?: string[]; allow_partial_resources?: boolean },
       Record<string, unknown>
     >(async (call) => {
       const user = await requireCaller(context, call);
@@ -304,8 +404,14 @@ function buildAuthImplementation(
       const resources = requested
         .map((resourceId) => available.get(resourceId))
         .filter((item): item is ResourcePermission => Boolean(item));
-      if (resources.length !== requested.length) {
-        throw grpcError(status.PERMISSION_DENIED, "User is not allowed to access every requested resource");
+      const allowPartial = call.request.allow_partial_resources === true;
+      if (allowPartial ? resources.length === 0 : resources.length !== requested.length) {
+        throw grpcError(
+          status.PERMISSION_DENIED,
+          allowPartial
+            ? "User is not allowed to access any requested resource"
+            : "User is not allowed to access every requested resource",
+        );
       }
 
       const token = await issueAuthorizationToken(
@@ -315,7 +421,7 @@ function buildAuthImplementation(
         resources,
       );
       return {
-        token: asUserToken(token, user, tokenExpiryMs(context)),
+        token: asUserToken(token, user, tokenExpirySeconds(context)),
       };
     }),
 
@@ -447,13 +553,168 @@ function buildRebacImplementation(
     DeleteResource: unary<{ resource_id?: string }, Record<string, never>>(async (call) => {
       const caller = await requireCaller(context, call);
       const resourceId = call.request.resource_id ?? "";
-      if (!validResourceId(resourceId) || !getResource(context.config.dbPath, resourceId)) {
+      const existing = validResourceId(resourceId)
+        ? getResource(context.config.dbPath, resourceId)
+        : null;
+      if (!existing) {
         throw grpcError(status.NOT_FOUND, "Resource was not found");
       }
-      if (!hasResourcePermission(context.config.dbPath, caller, resourceId, "admin")) {
+      if (!canAdministerResource(context.config.dbPath, caller, existing)) {
         throw grpcError(status.PERMISSION_DENIED, "Resource administrator access is required");
       }
       deleteResource(context.config.dbPath, resourceId);
+      return {};
+    }),
+  };
+}
+
+function buildUserServiceImplementation(
+  context: AuthServiceContext,
+): UntypedServiceImplementation {
+  return {
+    UserGet: unary<
+      { partition?: Uint8Array; id?: string[] },
+      Record<string, unknown>
+    >(async (call) => {
+      const caller = await requireCaller(context, call);
+      const partition = optionalPartitionToResourceId(call.request.partition);
+      if (!partition.valid) {
+        throw grpcError(status.INVALID_ARGUMENT, "partition must be empty or a 16-byte repository ID");
+      }
+      if (
+        partition.resourceId &&
+        !hasResourcePermission(context.config.dbPath, caller, partition.resourceId)
+      ) {
+        throw grpcError(status.PERMISSION_DENIED, "Repository access is required");
+      }
+      const uniqueIds = [...new Set(call.request.id ?? [])];
+      const users = uniqueIds
+        .map((id) => (/^\d+$/.test(id) ? getUserById(context.config.dbPath, Number(id)) : null))
+        .filter((user): user is User => Boolean(user))
+        .map(asLoreUserV1);
+      return { user: users };
+    }),
+
+    UserFind: unary<
+      { partition?: Uint8Array; query?: string; username?: string; display_name?: string },
+      Record<string, unknown>
+    >(async (call) => {
+      const caller = await requireCaller(context, call);
+      const partition = optionalPartitionToResourceId(call.request.partition);
+      if (!partition.valid) {
+        throw grpcError(status.INVALID_ARGUMENT, "partition must be empty or a 16-byte repository ID");
+      }
+      if (
+        partition.resourceId &&
+        !hasResourcePermission(context.config.dbPath, caller, partition.resourceId)
+      ) {
+        throw grpcError(status.PERMISSION_DENIED, "Repository access is required");
+      }
+      const candidate =
+        call.request.query === "username"
+          ? (call.request.username ?? "")
+          : call.request.query === "display_name"
+            ? (call.request.display_name ?? "")
+            : (call.request.username || call.request.display_name || "");
+      const trimmed = candidate.trim();
+      if (!trimmed) return { user: [] };
+      const user = getUserByUsername(context.config.dbPath, trimmed);
+      return { user: user ? [asLoreUserV1(user)] : [] };
+    }),
+  };
+}
+
+function buildRepositoryRegistryImplementation(
+  context: AuthServiceContext,
+): UntypedServiceImplementation {
+  return {
+    RepositoryList: serverStreaming<Record<string, never>>(async (call) => {
+      const caller = await requireCallerFromMetadata(context, call.metadata);
+      const entries = getUserResourcePermissions(context.config.dbPath, caller, "urc-");
+      for (const entry of entries) {
+        if (!validResourceId(entry.resource_id)) continue;
+        call.write({
+          id: Buffer.from(entry.resource_id.slice(4), "hex"),
+          permission: entry.permission,
+        });
+      }
+      call.end();
+    }),
+
+    RepositoryRegister: unary<
+      { id?: Uint8Array; name?: string },
+      Record<string, never>
+    >(async (call) => {
+      const caller = await requireCaller(context, call);
+      const resourceId = repositoryBytesToResourceId(call.request.id);
+      if (!resourceId) {
+        throw grpcError(status.INVALID_ARGUMENT, "id must be a non-zero 16-byte repository ID");
+      }
+      const name = (call.request.name ?? "").trim();
+      if (!name) {
+        throw grpcError(status.INVALID_ARGUMENT, "name is required");
+      }
+      const existing = getResource(context.config.dbPath, resourceId);
+      if (existing) {
+        if (existing.resource_name !== name) {
+          throw grpcError(
+            status.ALREADY_EXISTS,
+            "Repository is already registered under another name",
+          );
+        }
+        if (
+          !canAdministerResource(context.config.dbPath, caller, existing) &&
+          !hasResourcePermission(context.config.dbPath, caller, resourceId, "write")
+        ) {
+          throw grpcError(status.PERMISSION_DENIED, "Not permitted to register this repository");
+        }
+        return {};
+      }
+      createResource(context.config.dbPath, resourceId, name, caller.id);
+      return {};
+    }),
+
+    RepositoryUnregister: unary<
+      { id?: Uint8Array },
+      Record<string, never>
+    >(async (call) => {
+      const caller = await requireCaller(context, call);
+      const resourceId = repositoryBytesToResourceId(call.request.id);
+      if (!resourceId) {
+        throw grpcError(status.INVALID_ARGUMENT, "id must be a non-zero 16-byte repository ID");
+      }
+      const existing = getResource(context.config.dbPath, resourceId);
+      // 遵循 lore.user.v1 契约：注销未登记的仓库按幂等成功处理。
+      if (!existing) return {};
+      if (!canAdministerResource(context.config.dbPath, caller, existing)) {
+        throw grpcError(status.PERMISSION_DENIED, "Not permitted to delete this repository");
+      }
+      deleteResource(context.config.dbPath, resourceId);
+      return {};
+    }),
+
+    RepositoryRename: unary<
+      { id?: Uint8Array; name?: string },
+      Record<string, never>
+    >(async (call) => {
+      const caller = await requireCaller(context, call);
+      const resourceId = repositoryBytesToResourceId(call.request.id);
+      if (!resourceId) {
+        throw grpcError(status.INVALID_ARGUMENT, "id must be a non-zero 16-byte repository ID");
+      }
+      const name = (call.request.name ?? "").trim();
+      if (!name) {
+        throw grpcError(status.INVALID_ARGUMENT, "name is required");
+      }
+      const existing = getResource(context.config.dbPath, resourceId);
+      if (!existing) {
+        throw grpcError(status.NOT_FOUND, "Repository was not found");
+      }
+      if (!canAdministerResource(context.config.dbPath, caller, existing)) {
+        throw grpcError(status.PERMISSION_DENIED, "Not permitted to rename this repository");
+      }
+      if (existing.resource_name === name) return {};
+      renameResource(context.config.dbPath, resourceId, name);
       return {};
     }),
   };
@@ -495,6 +756,11 @@ export async function startGrpcServer(
   });
   server.addService(proto.authService, buildAuthImplementation(context));
   server.addService(proto.rebacService, buildRebacImplementation(context));
+  server.addService(proto.userService, buildUserServiceImplementation(context));
+  server.addService(
+    proto.repositoryRegistryService,
+    buildRepositoryRegistryImplementation(context),
+  );
 
   const { credentials, secure } = serverCredentials(context);
   const address = `${context.config.grpcHost}:${context.config.grpcPort}`;
