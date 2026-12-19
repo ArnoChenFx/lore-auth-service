@@ -10,11 +10,11 @@ import { generateKeyPair, exportJWK, exportPKCS8, exportSPKI, importPKCS8, impor
 import { createHash } from "crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join, resolve } from "path";
-import type { KeyLike } from "jose";
+import type { CryptoKey } from "jose";
 
 export interface KeyMaterial {
-  publicKey: KeyLike;
-  privateKey: KeyLike;
+  publicKey: CryptoKey;
+  privateKey: CryptoKey;
   kid: string;
   alg: string;
 }

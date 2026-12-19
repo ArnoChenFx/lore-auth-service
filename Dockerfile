@@ -4,7 +4,7 @@
 # the full Bun CLI runtime.
 
 # ── Stage 1: Build standalone AOT-trimmed executable ──
-FROM oven/bun:1.5-alpine AS builder
+FROM oven/bun:alpine AS builder
 WORKDIR /app
 
 COPY package.json bun.lock ./
