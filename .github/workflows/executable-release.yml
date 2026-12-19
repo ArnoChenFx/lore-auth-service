@@ -42,49 +42,89 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     needs: verify
-    runs-on: ubuntu-latest
+    # Each target builds on a runner of its own platform so Bun can produce a native
+    # AOT + trim executable. Bun 1.5 AOT only builds for the platform it runs on.
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: linux-x64
+            runner: ubuntu-latest
             executable: lore-auth
+            libc: glibc
           - target: linux-arm64
+            runner: ubuntu-24.04-arm
             executable: lore-auth
+            libc: glibc
           - target: linux-x64-musl
+            runner: ubuntu-latest
             executable: lore-auth
+            libc: musl
           - target: linux-arm64-musl
+            runner: ubuntu-24.04-arm
             executable: lore-auth
+            libc: musl
           - target: windows-x64
+            runner: windows-latest
             executable: lore-auth.exe
+            libc: none
           - target: macos-x64
+            runner: macos-15-intel
             executable: lore-auth
+            libc: none
           - target: macos-arm64
+            runner: macos-latest
             executable: lore-auth
+            libc: none
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
 
       - name: Set up Bun
+        if: matrix.libc != 'musl'
         uses: oven-sh/setup-bun@v2
 
       - name: Install locked dependencies
+        if: matrix.libc != 'musl'
         run: bun install --frozen-lockfile
 
+      # Musl targets compile inside the Alpine Bun image, which is a native musl host.
+      # The container runs as the runner user so dist/ stays writable by later steps.
+      - name: Compile musl target in Alpine
+        if: matrix.libc == 'musl'
+        shell: bash
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            --env HOME=/tmp \
+            --volume "$GITHUB_WORKSPACE:/app" \
+            --workdir /app \
+            oven/bun:alpine \
+            sh -euc '
+              bun --version
+              bun install --frozen-lockfile
+              bun run ./scripts/compile.ts --target=${{ matrix.target }}
+            '
+          ls -l "dist/${{ matrix.target }}/${{ matrix.executable }}"
+
       - name: Compile target
+        if: matrix.libc != 'musl'
+        shell: bash
         run: bun run build:compile --target=${{ matrix.target }}
 
       - name: Verify Linux glibc executable
-        if: matrix.target == 'linux-x64'
+        if: matrix.libc == 'glibc'
+        shell: bash
         run: bun run test:compiled dist/${{ matrix.target }}/lore-auth
 
       - name: Verify Linux musl executable
-        if: matrix.target == 'linux-x64-musl'
+        if: matrix.libc == 'musl'
         shell: bash
         run: |
           executable="$GITHUB_WORKSPACE/dist/${{ matrix.target }}/lore-auth"
           test -x "$executable"
-          expected_version="$(bun -p "require('./package.json').version")"
+          expected_version="$(docker run --rm --volume "$GITHUB_WORKSPACE:/app:ro" --workdir /app oven/bun:alpine bun -p "require('./package.json').version")"
           docker run --rm \
             --env EXPECTED_VERSION="$expected_version" \
             --volume "$GITHUB_WORKSPACE/dist/${{ matrix.target }}:/app:ro" \
@@ -96,6 +136,17 @@ jobs:
               test "$version" = "$EXPECTED_VERSION"
               ./lore-auth --check-embedded-protos
             '
+
+      - name: Verify native executable version
+        if: matrix.libc == 'none'
+        shell: bash
+        run: |
+          executable="dist/${{ matrix.target }}/${{ matrix.executable }}"
+          expected_version="$(bun -p "require('./package.json').version")"
+          actual_version="$("./$executable" --version)"
+          echo "version: $actual_version (expected $expected_version)"
+          test "$actual_version" = "$expected_version"
+          ls -l "$executable"
 
       - name: Upload compiled executable
         uses: actions/upload-artifact@v7
