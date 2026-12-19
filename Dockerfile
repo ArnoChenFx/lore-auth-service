@@ -20,7 +20,7 @@ RUN bun run ./scripts/compile.ts \
     && chmod +x /app/lore-auth
 
 # ── Stage 2: Minimal runtime ──
-FROM alpine:3.22 AS runtime
+FROM alpine:3.25 AS runtime
 
 # libstdc++/libgcc are required by Bun musl binaries; su-exec drops root privileges;
 # ca-certificates supports outbound TLS trust.

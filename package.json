@@ -12,7 +12,7 @@
     "repository:id": "bun run ./scripts/repository-id.ts",
     "test:compiled": "bun run ./scripts/smoke-compiled.ts",
     "test": "bun test",
-    "typecheck": "bunx tsc --noEmit"
+    "typecheck": "bun check"
   },
   "dependencies": {
     "@grpc/grpc-js": "^1.14.7",
