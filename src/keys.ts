@@ -8,13 +8,13 @@
 
 import { generateKeyPair, exportJWK, exportPKCS8, exportSPKI, importPKCS8, importSPKI } from "jose";
 import { createHash } from "crypto";
-import { existsSync, mkdirSync, readFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { join, resolve } from "path";
-import type { KeyLike } from "jose";
+import type { CryptoKey } from "jose";
 
 export interface KeyMaterial {
-  publicKey: KeyLike;
-  privateKey: KeyLike;
+  publicKey: CryptoKey;
+  privateKey: CryptoKey;
   kid: string;
   alg: string;
 }
@@ -40,7 +40,6 @@ async function generateAndPersist(dir: string, alg: string): Promise<KeyMaterial
   const publicPem = await exportSPKI(publicKey);
 
   mkdirSync(dir, { recursive: true });
-  const { writeFileSync } = await import("fs");
   writeFileSync(join(dir, "private.pem"), privatePem, { mode: 0o600 });
   writeFileSync(join(dir, "public.pem"), publicPem, { mode: 0o644 });
 

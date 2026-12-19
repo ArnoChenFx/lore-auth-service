@@ -119,7 +119,13 @@ async function compile(target: CompileTarget, native: boolean): Promise<void> {
   // executable name identical inside each release archive.
   const outputPath = join("dist", target.name, target.executable);
   await mkdir(dirname(outputPath), { recursive: true });
-  console.log(`[compile] ${target.name} -> ${outputPath}`);
+  if (native) {
+    console.log(`[compile] ${target.name} (AOT + trim) -> ${outputPath}`);
+  } else {
+    console.log(
+      `[compile] ${target.name} (non-AOT cross-target; Bun 1.5 AOT only builds for the host platform) -> ${outputPath}`,
+    );
+  }
 
   for (let attempt = 1; attempt <= 2; attempt += 1) {
     const result = await Bun.build({
@@ -135,7 +141,9 @@ async function compile(target: CompileTarget, native: boolean): Promise<void> {
       compile: native
         ? {
             outfile: outputPath,
-            // Omit the target for native builds so Bun can reuse the installed runtime.
+            // Bun v1.5 AOT + trim supports native host builds only.
+            aot: true,
+            trim: true,
             autoloadDotenv: true,
             autoloadBunfig: false,
             autoloadTsconfig: false,

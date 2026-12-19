@@ -1,19 +1,30 @@
 # ── Lore Auth Service Dockerfile ──
-# Based on the official oven/bun image, using a multi-stage build to reduce the final image size.
+# Multi-stage build compiling a standalone Bun 1.5 AOT-trimmed executable in the builder
+# stage and running it on a minimal Alpine image without node_modules/, src/, proto/, or
+# the full Bun CLI runtime.
 
-# ── Stage 1: Install dependencies ──
-FROM oven/bun:1-alpine AS deps
+# ── Stage 1: Build standalone AOT-trimmed executable ──
+FROM oven/bun:alpine AS builder
 WORKDIR /app
 
-# Copy dependency manifests first to leverage Docker layer caching.
 COPY package.json bun.lock ./
-RUN bun install --frozen-lockfile --production
+RUN bun install --frozen-lockfile
 
-# ── Stage 2: Runtime ──
-FROM oven/bun:1-alpine AS runtime
+COPY tsconfig.json ./
+COPY src/ ./src/
+COPY proto/ ./proto/
+COPY scripts/ ./scripts/
 
-# Install su-exec so the entrypoint can drop to the non-root user after fixing permissions.
-RUN apk add --no-cache su-exec
+RUN bun run ./scripts/compile.ts \
+    && cp dist/linux-*/lore-auth /app/lore-auth \
+    && chmod +x /app/lore-auth
+
+# ── Stage 2: Minimal runtime ──
+FROM alpine:3.25 AS runtime
+
+# libstdc++/libgcc are required by Bun musl binaries; su-exec drops root privileges;
+# ca-certificates supports outbound TLS trust.
+RUN apk add --no-cache libstdc++ libgcc su-exec ca-certificates
 
 # Run as a non-root user.
 RUN addgroup --system --gid 1001 lore \
@@ -21,13 +32,7 @@ RUN addgroup --system --gid 1001 lore \
 
 WORKDIR /app
 
-# Copy node_modules from the deps stage.
-COPY --from=deps /app/node_modules ./node_modules
-
-# Copy source code and project configuration.
-COPY package.json bun.lock tsconfig.json ./
-COPY src/ ./src/
-COPY proto/ ./proto/
+COPY --from=builder /app/lore-auth /app/lore-auth
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 # Create data directories and set ownership.
@@ -37,15 +42,15 @@ COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 # The entrypoint will re-apply ownership at runtime to handle named volumes.
 RUN mkdir -p /app/keys /app/data /app/certs \
     && chown -R lore:lore /app \
-    && chmod +x /usr/local/bin/docker-entrypoint.sh
+    && chmod +x /app/lore-auth /usr/local/bin/docker-entrypoint.sh
 
 EXPOSE 8080 50051
 
 ENTRYPOINT ["docker-entrypoint.sh"]
 
-# Health check.
+# Health check using the binary's built-in flag (no Bun CLI needed in runtime image).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD bun -e "fetch(process.env.HEALTHCHECK_URL).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+    CMD ["/app/lore-auth", "--healthcheck"]
 
 # Default environment variables (can be overridden by docker-compose or -e).
 ENV PORT=8080 \
@@ -63,4 +68,4 @@ ENV PORT=8080 \
     ADMIN_USERNAME=admin
 
 # ADMIN_PASSWORD has no default; the container refuses to start until it is supplied at runtime.
-CMD ["bun", "run", "src/index.ts"]
+CMD ["/app/lore-auth"]

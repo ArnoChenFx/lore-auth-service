@@ -779,6 +779,17 @@ async function main(): Promise<void> {
     return;
   }
 
+  // Lightweight health check for minimal container runtime images without the full Bun CLI.
+  if (args.includes("--healthcheck")) {
+    const url = process.env.HEALTHCHECK_URL?.trim() || "http://localhost:8080/health_check";
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(4000) });
+      process.exit(response.ok ? 0 : 1);
+    } catch {
+      process.exit(1);
+    }
+  }
+
   const context = await createAuthServiceContext();
   const tokenFor = args.find((argument) => argument.startsWith("--token-for="));
 

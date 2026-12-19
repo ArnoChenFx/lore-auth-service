@@ -7,20 +7,20 @@
     "dev": "bun run --watch src/index.ts",
     "start": "bun run src/index.ts",
     "bootstrap": "bun run src/index.ts --bootstrap",
-    "build:compile": "bun run scripts/compile.ts",
-    "build:compile:all": "bun run scripts/compile.ts --all",
-    "repository:id": "bun run scripts/repository-id.ts",
-    "test:compiled": "bun run scripts/smoke-compiled.ts",
+    "build:compile": "bun run ./scripts/compile.ts",
+    "build:compile:all": "bun run ./scripts/compile.ts --all",
+    "repository:id": "bun run ./scripts/repository-id.ts",
+    "test:compiled": "bun run ./scripts/smoke-compiled.ts",
     "test": "bun test",
-    "typecheck": "bunx tsc --noEmit"
+    "typecheck": "bun check"
   },
   "dependencies": {
-    "@grpc/grpc-js": "^1.14.6",
+    "@grpc/grpc-js": "^1.14.7",
     "@grpc/proto-loader": "^0.8.1",
-    "jose": "^5.10.0"
+    "jose": "^6.3.1"
   },
   "devDependencies": {
-    "@types/bun": "^1.4.3",
-    "typescript": "^5.9.3"
+    "@types/bun": "^1.5.0",
+    "typescript": "^7.1.2"
   }
 }
