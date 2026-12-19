@@ -6,6 +6,7 @@
  * or `--target=<name>` for one explicit target.
  */
 
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
@@ -63,6 +64,29 @@ function isTargetName(value: string): value is TargetName {
 }
 
 /**
+ * Detect musl libc on Linux so native builds inside Alpine resolve to the musl targets.
+ * glibc builds of Bun report header.glibcVersionRuntime; musl builds do not.
+ */
+function isMuslLinux(): boolean {
+  if (existsSync("/etc/alpine-release")) return true;
+  const header = process.report?.getReport?.() as
+    | { header?: { glibcVersionRuntime?: string } }
+    | undefined;
+  if (header?.header && "glibcVersionRuntime" in header.header) {
+    return !header.header.glibcVersionRuntime;
+  }
+  for (const loader of ["/lib/ld-musl-x86_64.so.1", "/lib/ld-musl-aarch64.so.1"]) {
+    if (existsSync(loader)) return true;
+  }
+  try {
+    if (readFileSync("/proc/self/maps", "utf8").includes("ld-musl-")) return true;
+  } catch {
+    // Ignore; fall through to the glibc default.
+  }
+  return false;
+}
+
+/**
  * Convert Bun's platform and architecture names to the stable project target.
  * Unsupported combinations fail immediately to prevent mislabeled artifacts.
  */
@@ -74,7 +98,7 @@ function currentTarget(): TargetName {
       : process.platform === "darwin"
         ? `macos-${architecture}`
         : process.platform === "linux"
-          ? `linux-${architecture}`
+          ? `linux-${architecture}${isMuslLinux() ? "-musl" : ""}`
           : "";
 
   if (!isTargetName(value)) {
@@ -100,18 +124,24 @@ interface SelectedTarget {
 }
 
 function selectedTargets(): SelectedTarget[] {
+  const host = currentTarget();
   if (Bun.argv.includes("--all")) {
-    return Object.values(targets).map((target) => ({ target, native: false }));
+    // The host target can be built natively with AOT + trim; the others are cross-compiled.
+    return Object.values(targets).map((target) => ({
+      target,
+      native: target.name === host,
+    }));
   }
 
   const requested = argumentValue("--target");
-  if (!requested) return [{ target: targets[currentTarget()], native: true }];
+  if (!requested) return [{ target: targets[host], native: true }];
   if (!isTargetName(requested)) {
     throw new Error(
       `Unknown compile target "${requested}". Available targets: ${Object.keys(targets).join(", ")}`,
     );
   }
-  return [{ target: targets[requested], native: false }];
+  // An explicit target that matches the host is still a native build, so it gets AOT + trim.
+  return [{ target: targets[requested], native: requested === host }];
 }
 
 async function compile(target: CompileTarget, native: boolean): Promise<void> {
@@ -164,7 +194,12 @@ async function compile(target: CompileTarget, native: boolean): Promise<void> {
     if (result.success) {
       try {
         const artifact = await stat(outputPath);
-        if (artifact.isFile() && artifact.size > 0) return;
+        if (artifact.isFile() && artifact.size > 0) {
+          console.log(
+            `[compile] ${target.name} -> ${(artifact.size / 1_000_000).toFixed(2)} MB (${artifact.size} bytes)`,
+          );
+          return;
+        }
       } catch {
         // The diagnostic below reports Bun's actual output paths.
       }
