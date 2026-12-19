@@ -32,17 +32,19 @@ RUN addgroup --system --gid 1001 lore \
 
 WORKDIR /app
 
-COPY --from=builder /app/lore-auth /app/lore-auth
+COPY --from=builder --chown=lore:lore /app/lore-auth /app/lore-auth
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-# Create data directories and set ownership.
+# Create data directories and set ownership without touching /app/lore-auth
+# (already owned by lore:lore and executable from the builder stage) to avoid
+# copying the binary into a second image layer.
 # keys/   Stores RSA key pairs (persisted to a volume).
 # data/   Stores the SQLite database (persisted to a volume).
 # certs/  Optional production TLS certificate and private key.
 # The entrypoint will re-apply ownership at runtime to handle named volumes.
 RUN mkdir -p /app/keys /app/data /app/certs \
-    && chown -R lore:lore /app \
-    && chmod +x /app/lore-auth /usr/local/bin/docker-entrypoint.sh
+    && chown lore:lore /app /app/keys /app/data /app/certs \
+    && chmod +x /usr/local/bin/docker-entrypoint.sh
 
 EXPOSE 8080 50051
 
